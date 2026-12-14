@@ -1,0 +1,12 @@
+data/
+log/
+
+__pycache__/
+.idea/
+
+
+*.pt
+*.log
+log.txt
+online.jsonl
+runs/
