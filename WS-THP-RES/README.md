@@ -10,18 +10,24 @@
 python3 -m pip install -r requirements.txt
 python3 -c 'import torch; print(torch.cuda.get_device_name(0), torch.cuda.is_bf16_supported())'
 python3 -m unittest discover -s tests -v
-bash run.sh --cl --device cuda --bf16 --out runs/cl
+bash run.sh --cl --device cuda --bf16
 ```
 
 不使用混合精度时去掉 `--bf16`。默认在第一张可见 GPU 上运行。BF16 仅用于 Task 00 离线训练的前向计算。强度头似然、损失、模型权重、在线更新和等价性检查保留 FP32，部分统计量用 FP64 归约。Wake 合并门控、梯度、预测和有限性检查的标量回传，Light Sleep 合并效用和等价性检查的回传。逐事件因果更新仍保留路由决策和必要的同步。
 
+### 批量运行不同投影秩
+
+`bash run.sh` 或 `bash run.sh --cl` 按 2、4、6、8、16 的顺序独立训练。每个秩完成全部指定任务后才开始下一个。结果分别写入 `runs/rank_2/` 到 `runs/rank_16/`，每个目录包含 `metrics.json`、`checkpoint/` 和 `train.log`。批量运行时，`--out runs/exp2` 会将各秩写入 `runs/exp2/rank_<r>/`。遇到已有结果或训练失败时，脚本停止。
+
 ### 手动设置投影秩
+
+显式指定秩只运行一次。此时 `--out` 指定该次实验的完整输出目录。续训、只读评估和查看帮助也只执行一次。
 
 ```bash
 bash run.sh --cl --projector-rank 12 --out runs/ws-r12
 ```
 
-`--projector-rank` 和 `--rank` 等价。秩 r 为 1 到 `--width` 之间的整数，默认 16。共享投影 A 输出 r 维特征，S 和每个槽的 E、P 矩阵形状为 d_model × r。续训和只读评估会自动使用检查点中的秩。更换秩时请新开实验并指定新输出目录。
+`--projector-rank` 和 `--rank` 等价。秩 r 为 1 到 `--width` 之间的整数。直接运行 `Continual.py` 时默认 16。共享投影 A 输出 r 维特征，S 和每个槽的 E、P 矩阵形状为 d_model × r。续训和只读评估会自动使用检查点中的秩。更换秩时请新开实验并指定新输出目录。
 
 ### 训练与划分
 
@@ -36,7 +42,7 @@ bash run.sh --cl --projector-rank 12 --out runs/ws-r12
 `--until` 指定最后执行的任务编号（含）。以下例子分两次跑完整流程，最后一条命令只读评估。
 
 ```bash
-bash run.sh --cl --device cuda --bf16 --out runs/part --until 4
+bash run.sh --cl --device cuda --bf16 --rank 16 --out runs/part --until 4
 bash run.sh --cl --device cuda --out runs/part --resume runs/part/checkpoint/task_04_best.pt
 bash run.sh --cl --device cuda --resume runs/part/checkpoint/task_09_best.pt --eval-only
 ```

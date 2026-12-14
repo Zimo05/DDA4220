@@ -1,4 +1,6 @@
-"""Event-wise Wake updates for a calibrated THP, one stream at a time."""
+"""Event-wise Wake updates with independent transient state and one shared bank."""
+from dataclasses import dataclass, field
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -7,16 +9,33 @@ from Utils import causal_nll
 
 
 def entmax15(scores):
-    """Exact 1.5-entmax for a vector of active scores, including the null slot."""
-    x = (scores - scores.max()) / 2
-    z = x.sort(descending=True).values
-    n = torch.arange(1, len(z) + 1, device=z.device, dtype=z.dtype)
-    mean = z.cumsum(0) / n
-    variance = z.square().cumsum(0) / n - mean.square()
+    """1.5-entmax along the slot axis, with an always-present null slot."""
+    # Threshold is at most one below max(x). Keep masked -inf out of cumsums.
+    x = ((scores - scores.amax(-1, keepdim=True)) / 2).clamp_min(-2.)
+    z = x.sort(dim=-1, descending=True).values
+    n = torch.arange(1, z.size(-1) + 1, device=z.device, dtype=z.dtype)
+    mean = z.cumsum(-1) / n
+    variance = z.square().cumsum(-1) / n - mean.square()
     delta = 1 / n - variance
-    size = (z >= mean - delta.clamp_min(0).sqrt()).sum()
-    tau = mean[size - 1] - delta[size - 1].clamp_min(0).sqrt()
+    thresholds = mean - delta.clamp_min(0).sqrt()
+    size = (z >= thresholds).sum(-1, keepdim=True)
+    tau = thresholds.gather(-1, size - 1)
     return (x - tau).relu().square()
+
+
+@dataclass
+class BatchWakeState:
+    """Transient tensors only. Never register them as parameters or buffers."""
+    t: torch.Tensor            # [B,T]
+    k: torch.Tensor            # [B,T], right-padded
+    C_wm: torch.Tensor         # [B,r,r]
+    grad_ema: torch.Tensor     # [B,r,r]
+    mean: torch.Tensor         # [B]
+    var: torch.Tensor          # [B]
+    steps: torch.Tensor        # [B], excludes padding
+    alpha: torch.Tensor        # [B,M], excluding null
+    parents: list             # fixed topology for this batch
+    pending: list = field(default_factory=list)  # independent rows at window ends
 
 
 class WakeController(nn.Module):
@@ -103,9 +122,76 @@ class WakeController(nn.Module):
             node = int(self.parents[i])
         return delta
 
-    def query(self, t, k, ema=None):
+    def new_batch(self, times, marks):
+        if times.ndim != 2 or times.shape != marks.shape or times.size(1) < 2:
+            raise ValueError('Expected [batch, time] times and marks')
+        b = times.size(0)
+        working = self.memory.C_wm.new_zeros(b, *self.memory.C_wm.shape)
+        return BatchWakeState(times, marks, working, torch.zeros_like(working),
+                              times.new_zeros(b), times.new_ones(b), marks.new_zeros(b),
+                              self.keys.new_zeros(b, len(self.count)), self.parents.tolist())
+
+    def route_batch(self, q, parents):
+        """Follow splits in creation order, moving only rows at the parent."""
+        nodes = self.owner.new_zeros(len(q))
+        offset = self.memory.C_sem.new_zeros(len(q), *self.memory.C_sem.shape)
+        for i, parent in enumerate(parents):
+            if parent < 0:
+                break
+            here = nodes == parent
+            side = (q @ self.centers[i].T).argmax(-1)
+            offset = offset + self.branches[i, side] * here[:, None, None]
+            nodes = torch.where(here, 2*i+1+side, nodes)
+        return nodes, offset
+
+    def retrieve_batch(self, q, nodes, mask=None):
+        used = (self.count > 0) & (self.owner == nodes[:, None])
+        if mask is not None:
+            used = used & mask
+        a, b, c = self.retrieval.unbind()
+        scores = a * (q @ self.keys.T) + b * self.utility + c * self.count.log1p()
+        # Null stays available even when a leaf has no occupied slots.
+        scores = F.pad(scores.masked_fill(~used, -torch.inf), (1, 0)) / self.temperature
+        return torch.lerp(entmax15(scores), scores.softmax(-1), self.mix)
+
+    def read_batch(self, context, ema, parents):
+        q = F.normalize(self.context(torch.cat([context, ema.flatten(1)], -1)), dim=-1)
+        nodes, offset = self.route_batch(q, parents)
+        weights = self.retrieve_batch(q, nodes)
+        retrieved = torch.einsum('bm,mij->bij', weights[:, 1:], self.memory.C_epi)
+        return q, offset, weights, retrieved
+
+    @torch.no_grad()
+    def step_batch(self, state, i, features, context):
+        """One synchronous event step. No updates to persistent memory here."""
+        active = state.k[:, i+1].ne(0)
+        _, offset, weights, retrieved = self.read_batch(context, state.grad_ema, state.parents)
+        with torch.enable_grad():
+            working = state.C_wm.detach().requires_grad_(True)
+            core = self.memory.C_sem + offset + retrieved + working
+            hidden = self.model.apply_memory(features, core)
+            loss = causal_nll(self.model, hidden, state.t[:, i:i+2], state.k[:, i:i+2])
+            loss = loss.squeeze(1).masked_fill(~active, 0.)
+            grad, = torch.autograd.grad(loss.sum(), working)
+        loss = loss.detach()
+        mean = torch.where(state.steps == 0, loss, state.mean)
+        updated, _, _, mean, var = self.transition(state.C_wm, loss, grad, weights, mean, state.var)
+        keep = active[:, None, None]
+        state.C_wm = torch.where(keep, updated, state.C_wm)
+        state.grad_ema = torch.where(keep, torch.lerp(state.grad_ema, grad, .1), state.grad_ema)
+        state.mean = torch.where(active, mean, state.mean)
+        state.var = torch.where(active, var, state.var)
+        state.alpha = torch.where(active[:, None], weights[:, 1:], state.alpha)
+        state.steps += active.long()
+        if (i+1) % self.window == 0 and i+1+self.validation < state.k.size(1):
+            # State updates replace tensors, so these snapshots never alias future steps.
+            state.pending.append((state.C_wm, state.grad_ema))
+        return loss, weights.argmax(1)
+
+    def query(self, t, k, ema=None, *, base_hidden=None):
         with torch.no_grad():
-            h = self._run(t, k, torch.zeros_like(self.memory.C_wm))[0][0, -1]
+            h = (self._run(t, k, torch.zeros_like(self.memory.C_wm))[0][0, -1]
+                 if base_hidden is None else base_hidden)
             gaps = t.diff() if len(t) > 1 else t.new_zeros(1)
             freq = F.one_hot(k - 1, self.model.num_types).to(t).mean(0)
             stats = torch.stack([gaps.mean(), gaps.std(unbiased=False)])
@@ -133,26 +219,38 @@ class WakeController(nn.Module):
 
     def _predict(self, t, k, working, ema):
         t, k = t[-self.window:], k[-self.window:]
-        q = self.query(t, k, ema)
+        features = None
+        if not self.model.training and self.model.rnn is None:
+            features = self.model.encode_before_projection(k[None], t[None], last_only=True)
+        base = self.model.apply_memory(features)[0, -1] if features is not None else None
+        q = self.query(t, k, ema, base_hidden=base)
         node = self.route(q)
         weights = self.retrieve(q, node)
         m = self.memory
         retrieved = torch.einsum('i,ijk->jk', weights[1:], m.C_epi)
-        h, (logits, gap) = self._run(t, k, m.C_sem + self.offset(node) + retrieved + working)
+        core = m.C_sem + self.offset(node) + retrieved + working
+        if features is None:
+            h, (logits, gap) = self._run(t, k, core)
+        else:
+            h = self.model.apply_memory(features, core)
+            logits = self.model.type_predictor(h, features.mask)
+            gap = self.model.time_predictor(h, features.mask)
         return h[:, -1:], logits[0, -1], gap[0, -1, 0], q, weights, retrieved
 
     def transition(self, working, loss, grad, weights, mean, var):
         """Functional inner update. Keep the gate-to-future-loss path differentiable."""
-        delta = loss - mean if mean is not None else loss.new_zeros(())
+        delta = loss - mean if mean is not None else torch.zeros_like(loss)
         surprise = delta / (var ** .5 + 1e-6)
         mean = loss if mean is None else mean + .1 * delta
         var = .9 * (var + .1 * delta.square())
-        entropy = -(weights * weights.clamp_min(1e-9).log()).sum()
-        x = torch.stack([surprise, grad.norm().log1p(), working.norm(), entropy])
-        gate, keep = self.adapt(x).sigmoid()
+        entropy = -(weights * weights.clamp_min(1e-9).log()).sum(-1)
+        norm = grad.norm(dim=(-2, -1))
+        x = torch.stack([surprise, norm.log1p(), working.norm(dim=(-2, -1)), entropy], -1)
+        gate, keep = self.adapt(x).sigmoid().unbind(-1)
         low, high = self.retention
         rho = low + (high - low) * keep
-        updated = rho * working - self.lr * gate * grad / grad.norm().clamp_min(1)
+        updated = (rho[..., None, None] * working
+                   - self.lr * gate[..., None, None] * grad / norm.clamp_min(1)[..., None, None])
         return updated, gate, rho, mean, var
 
     @torch.no_grad()
@@ -169,14 +267,27 @@ class WakeController(nn.Module):
         h, _ = self._run(t[..., :-1], k[..., :-1], self.memory.C_sem + residual)
         return causal_nll(self.model, h, *torch.atleast_2d(t, k)).view_as(t[..., 1:])
 
+    def prepare_replay(self, t, k):
+        """Reuse the exact same frozen features for competing memory proposals."""
+        if self.model.training or self.model.rnn is not None:
+            return lambda residual: self._loss(t, k, residual)
+        times, marks = torch.atleast_2d(t, k)
+        features = self.model.encode_before_projection(marks[:, :-1], times[:, :-1])
+
+        def score(residual):
+            h = self.model.apply_memory(features, self.memory.C_sem + residual)
+            return causal_nll(self.model, h, times, marks).view_as(t[..., 1:])
+        return score
+
     @torch.enable_grad()
     def candidate(self, t, k, steps=4, penalty=.01, node=0, working=None):
         """Fit against semantic memory alone, initialized from detached WM."""
         core = (self.memory.C_wm if working is None else working).detach().clone()
         offset = self.offset(node)
+        replay = self.prepare_replay(t, k)
         for _ in range(steps):
             core.requires_grad_()
-            loss = self._loss(t, k, offset + core).mean() + penalty * core.square().sum()
+            loss = replay(offset + core).mean() + penalty * core.square().sum()
             grad, = torch.autograd.grad(loss, core)
             core = core.detach() - self.lr * grad
         return core
@@ -218,7 +329,8 @@ class WakeController(nn.Module):
             core = torch.lerp(m.C_epi[j], core, eta)
             a, b = self.anchor_t[j], self.anchor_k[j]
             offset = self.offset(int(self.owner[j]))
-            if self._loss(a, b, offset + core).mean() > self._loss(a, b, offset + m.C_epi[j]).mean() + 1e-6:
+            replay = self.prepare_replay(a, b)
+            if replay(offset + core).mean() > replay(offset + m.C_epi[j]).mean() + 1e-6:
                 return 'discard'
             q = F.normalize(torch.lerp(self.keys[j], q, eta), dim=0)
             utility = torch.lerp(self.utility[j], utility, eta)
@@ -235,11 +347,16 @@ class WakeController(nn.Module):
     def write_features(self, core, q, retrieved, coherence, t, k, age):
         node = self.route(q)
         offset = self.offset(node)
+        replay = self.prepare_replay(t, k)
         def score(c):
-            return self._loss(t, k, offset + c)[-age:].mean()
+            return replay(offset + c)[-age:].mean()
         candidate_loss = score(core)
         absolute = score(torch.zeros_like(core)) - candidate_loss
         marginal = score(retrieved) - candidate_loss
+        return self.admission_features(core, q, coherence, absolute, marginal, node)
+
+    def admission_features(self, core, q, coherence, absolute, marginal, node):
+        # Read novelty and merge targets from the current, ordered bank.
         used = (self.count > 0) & (self.owner == node)
         novelty, j = core.new_tensor(1.), None
         if used.any():
@@ -254,6 +371,13 @@ class WakeController(nn.Module):
         _, core, q, retrieved, coherence = self.pending
         t, k = self.t[-self.window-age-1:], self.k[-self.window-age-1:]
         features, j = self.write_features(core, q, retrieved, coherence, t, k, age)
+        result = self.admit(core, q, features, j, t, k, age)
+        if result['action'] != 'defer':
+            self.pending = None
+        return result
+
+    @torch.no_grad()
+    def admit(self, core, q, features, j, t, k, age):
         absolute, marginal, novelty = features[:3]
         logits = self.write(features)
         if absolute <= 0 or marginal <= 0:
@@ -265,8 +389,6 @@ class WakeController(nn.Module):
         prob = logits.softmax(0)
         action = ('create', 'merge', 'defer', 'discard')[int(prob.argmax())]
         action = self._commit(action, j, core, q, absolute, t, k)
-        if action != 'defer':
-            self.pending = None
         return dict(action=action, utility=absolute, marginal=marginal, novelty=novelty, policy=prob)
 
     @torch.no_grad()

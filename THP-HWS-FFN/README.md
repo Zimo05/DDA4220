@@ -9,31 +9,56 @@ Source code for [Transformer Hawkes Process (ICML 2020)](https://arxiv.org/abs/2
 
 ```bash
 # 快速检查全部 10 个任务
-bash run.sh --cl --smoke --passes 1
+bash run.sh --cl --smoke --rank 4 --passes 1
 
 # 完整训练，自动选择 CUDA 或 CPU
-bash run.sh --cl --out runs/cl
+bash run.sh --cl
 
 # 查看参数
 bash run.sh --cl --help
 ```
 
-`--smoke` 用每个任务的前 4 条训练流，每份验证、测试和 anchor 文件各取第 1 条，预训练 2 轮，宽度 32、1 层、2 头、秩 4、4 个槽。结果仅用于调试，默认写入 `runs/smoke`。正式运行默认预训练 30 轮，宽度 64、4 层、4 头、秩 8、16 个槽，不启用 LSTM。用 `--device cpu` 或 `--device cuda` 指定设备。
+`--smoke` 用每个任务的前 4 条训练流，每份验证、测试和 anchor 文件各取第 1 条，预训练 2 轮，宽度 32、1 层、2 头、4 个槽。结果仅用于调试，按秩写入 `runs/smoke/rank_<r>/`。正式运行默认预训练 30 轮，宽度 64、4 层、4 头、16 个槽，不启用 LSTM。用 `--device cpu` 或 `--device cuda` 指定设备。
+
+### 批量运行不同投影秩
+
+`bash run.sh` 或 `bash run.sh --cl` 按 2、4、6、8、16 的顺序独立训练。每个秩完成全部指定任务后才开始下一个。结果分别写入 `runs/rank_2/` 到 `runs/rank_16/`，每个目录包含 `metrics.json`、`checkpoint/` 和 `train.log`。批量运行时，`--out runs/exp2` 会将各秩写入 `runs/exp2/rank_<r>/`。遇到已有结果或训练失败时，脚本停止。
 
 ### 手动设置投影秩
+
+显式指定秩只运行一次。此时 `--out` 指定该次实验的完整输出目录。续训、只读评估和查看帮助也只执行一次。
 
 ```bash
 bash run.sh --cl --projector-rank 12 --out runs/hws-r12
 ```
 
-`--projector-rank` 和 `--rank` 等价。秩 r 为 1 到 `--width` 之间的整数，正式运行默认 8，`--smoke` 默认 4。U、V 各有 r 列，工作记忆核心为 r × r。续训和只读评估会自动使用检查点中的秩。更换秩时请新开实验并指定新输出目录。
+`--projector-rank` 和 `--rank` 等价。秩 r 为 1 到 `--width` 之间的整数。直接运行 `Continual.py` 时正式配置默认 8，`--smoke` 默认 4。U、V 各有 r 列，工作记忆核心为 r × r。续训和只读评估会自动使用检查点中的秩。更换秩时请新开实验并指定新输出目录。
 
 ### 数据与更新
 
 - 根据 `benchmark_manifest.json` 依次读取任务。每行 CSV 是一条独立流，原始类型 0–7 进入模型时映射为 1–8。可用 `--data` 指向另一个 CL-core-v2 数据目录。
 - Task 00 用 train 预训练因果 THP，按 val NLL 选择主干并冻结。按文件顺序将 train 对半分，前半校准末层 FFN 的低秩基、预热记忆，后半训练控制器一遍。之后固定控制器。
-- Task 01–09 沿用上个任务的最佳状态，按 train 的原顺序逐事件执行 Wake。每条流结束清空临时状态，再做 Light Sleep 和 Deep Sleep。默认每个任务训练 50 轮（`--passes 50`），每轮按原顺序完整遍历一次训练集。每轮结束后验证，跑满 50 轮后恢复验证 NLL 最低的状态再进入下一任务。
+- Task 01–09 沿用上个任务的最佳状态，按 train 的文件顺序分批执行 Wake，默认每批 16 条流。默认每个任务训练 50 轮（`--passes 50`），每轮按原顺序完整遍历一次训练集。每轮结束后验证，跑满 50 轮后恢复验证 NLL 最低的状态再进入下一任务。
 - val 仅用于选取检查点。每个任务完成后只读评估已见任务的 test 和全部固定 anchors。预测使用历史窗口、层级路由和持久记忆，工作记忆与梯度 EMA 置零。默认窗口为 16，写入验证长度为 4。此入口运行主任务序列，不额外运行 K-shot 和对照实验。
+
+### 批量训练
+
+```bash
+# 单个秩，16 条流并行
+bash run.sh --cl --rank 8 --batch-size 16 --out runs/batch16/rank_8
+
+# 顺序运行五个秩，每批 32 条流
+bash run.sh --cl --batch-size 32 --out runs/batch32
+```
+
+同一批次的流在时间轴上因果更新，共享批次开始时的持久记忆。每个任务 128 条流时，批大小 16 对应每轮 8 次整合。批大小改变共享记忆写入与整合的频率，因此不同批大小的训练轨迹可能不同。使用 `--batch-size 1` 可保留原逐流训练方式。
+
+1. `encode_before_projection` 按滑动窗口编码每个前缀，默认最多 16 个已观测事件。`apply_memory` 让查询和自适应预测复用最后一层注意力、W1 和 GELU 的计算结果。只缓存与记忆无关的特征。
+2. `BatchWakeState` 在每批开始时建立形状为 `[B,r,r]` 的工作记忆与梯度 EMA。每条流独立维护统计量、有效步数、检索权重和候选记录。每个时间步用有效损失之和计算一次梯度，在每行内归一化。填充行不更新状态。检查点仍保留原来的二维 `C_wm`。
+3. 每次层级分裂同时路由匹配的行。检索按各行的叶节点过滤槽位，始终保留空槽。语义记忆、情节记忆、树结构与槽位统计由所有流共享。
+4. 并行拟合窗口候选，使用其后的验证事件比较候选、语义与检索结果。批末按文件顺序和窗口顺序检查当前槽位、处理延迟验证、创建或合并，再执行一次 Light Sleep 和 Deep Sleep。同批预测看不到其他流刚产生的写入。
+
+同一任务的各轮复用冻结主干的因果窗口特征，重新计算检索结果和损失。验证、测试和 anchors 使用批量窗口评估，忽略填充位置。有效转移数和训练批数分别见 `train.transitions` 和 `train.batches`。续跑时可以显式指定 `--batch-size`。旧版检查点里的批大小原本只控制离线训练，新版也用于 Task 01–09。
 
 ### 输出与续跑
 
@@ -41,7 +66,7 @@ bash run.sh --cl --projector-rank 12 --out runs/hws-r12
 `checkpoint/task_XX_best.pt` 和 `task_XX_last.pt` 包含主干、校准基、记忆槽、层级结构、控制器、配置和先前任务的评估记录。只在任务边界恢复，继续训练使用 best。下列三条命令可依次执行。
 
 ```bash
-bash run.sh --cl --until 1 --out runs/part
+bash run.sh --cl --rank 8 --until 1 --out runs/part
 bash run.sh --cl --resume runs/part/checkpoint/task_01_best.pt
 bash run.sh --cl --resume runs/part/checkpoint/task_09_best.pt --eval-only
 ```
@@ -57,7 +82,7 @@ bash run.sh --cl --resume runs/part/checkpoint/task_09_best.pt --eval-only
 
 ### Instructions
 1. Put the data folder inside the root folder, modify the **data** entry in **run.sh** accordingly. The datasets are available [here](https://drive.google.com/drive/folders/0BwqmV0EcoUc8UklIR1BKV25YR1U?resourcekey=0-OrlU87jyc1m-dVMmY5aC4w&usp=sharing).
-2. **bash run.sh** to run the code.
+2. **bash run.sh --single** to run the code.
 
 ### WS-FFN calibration
 

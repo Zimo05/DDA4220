@@ -13,6 +13,7 @@ import torch
 import Utils
 from Main import train_epoch, eval_epoch
 from preprocess.Dataset import get_dataloader
+from transformer.Batch import batches, score_batch, train_batch
 from transformer.Learning import train_controllers
 from transformer.Models import Transformer
 from transformer.Sleep import DeepSleep, LightSleep
@@ -87,36 +88,26 @@ def pair(stream):
 
 
 @torch.no_grad()
-def score(wake, sequences):
-    """Read the bank and hierarchy without changing any online state or fitting to targets."""
-    zero = torch.zeros_like(wake.memory.C_wm)
-    totals = zero.new_zeros(4, dtype=torch.float64)
-    n = 0
-    for stream in sequences:
-        times, marks = pair(stream)
-        t = zero.new_tensor(times)
-        k = zero.new_tensor(marks, dtype=torch.long)
-        hidden, logits, gaps = [], [], []
-        for i in range(1, len(t)):
-            h, pred, gap, *_ = wake._predict(t[:i], k[:i], zero, zero)
-            hidden.append(h)
-            logits.append(pred)
-            gaps.append(gap)
-        loss = Utils.causal_nll(wake.model, torch.cat(hidden, dim=1), t[None], k[None])
-        error = torch.stack(gaps) - t.diff()
-        correct = torch.stack(logits).argmax(-1).eq(k[1:] - 1)
-        totals += torch.stack((loss.sum(), error.abs().sum(), error.square().sum(), correct.sum()))
-        n += len(t) - 1
-    loss, ae, se, correct = totals.tolist()
+def score(wake, sequences, batch_size=16):
+    """Score independent causal windows in batches, with no memory writes."""
+    return score_batches(wake, batches(wake, sequences, batch_size))
+
+
+def score_batches(wake, prepared):
+    totals = wake.keys.new_zeros(5, dtype=torch.float64)
+    for batch in prepared:
+        totals += score_batch(wake, *batch)
+    loss, ae, se, correct, n = totals.tolist()
+    n = int(n)
     if not n or not all(map(math.isfinite, (loss, ae, se))):
         raise ValueError('Empty or nonfinite evaluation')
     return dict(transitions=n, nll=loss/n, ll=-loss/n, mae=ae/n,
                 rmse=math.sqrt(se/n), accuracy=correct/n)
 
 
-def report(wake, data, task, history):
-    tests = [score(wake, data.split(i, 'test')) for i in range(task+1)]
-    anchors = {a['regime_id']: score(wake, data.read(a['path']))
+def report(wake, data, task, history, batch_size):
+    tests = [score(wake, data.split(i, 'test'), batch_size) for i in range(task+1)]
+    anchors = {a['regime_id']: score(wake, data.read(a['path']), batch_size)
                for a in data.anchors}
     persistent = [anchors[a['regime_id']]['ll'] for a in data.anchors
                   if a['evaluation_scope'] == 'persistent' and data.first_seen[a['regime_id']] <= task]
@@ -213,28 +204,45 @@ def bootstrap(data, cfg, device, checkpoint):
     return wake, sleep, info
 
 
-def online_pass(wake, sleep, streams):
+def _single_stream(wake, stream):
+    """Reference online behavior for --batch-size 1."""
+    actions = Counter()
+    total = wake.keys.new_zeros((), dtype=torch.float64)
+    for time, mark in zip(*pair(stream)):
+        result = wake.step(time, mark)
+        if result is not None:
+            total += result['nll']
+            if result['action']:
+                actions[result['action']] += 1
+    return total, len(stream) - 1, actions
+
+
+def online_pass(wake, sleep, streams, batch_size=16, *, prepared=None):
+    wake.reset_stream()
     deep = DeepSleep()
     actions, light_status, deep_status = Counter(), Counter(), Counter()
     total = wake.keys.new_zeros((), dtype=torch.float64)
     transitions = 0
-    for stream in streams:
-        for time, mark in zip(*pair(stream)):
-            result = wake.step(time, mark)
-            if result is not None:
-                total += result['nll']
-                transitions += 1
-                if result['action']:
-                    actions[result['action']] += 1
+    if batch_size == 1:
+        updates = (_single_stream(wake, stream) for stream in streams)
+    else:
+        if prepared is None:
+            prepared = batches(wake, streams, batch_size)
+        updates = (train_batch(wake, *batch) for batch in prepared)
+    for loss, count, writes in updates:
+        total += loss
+        transitions += count
+        actions.update(writes)
         wake.reset_stream()
         light_status[sleep(wake)['status']] += 1
         deep_status[deep(wake)['status']] += 1
     return dict(transitions=transitions, online_nll=float(total)/transitions,
+                batch_size=batch_size, batches=sum(light_status.values()),
                 actions=dict(actions), light=dict(light_status), deep=dict(deep_status))
 
 
 def evaluate(state, wake, data):
-    row = report(wake, data, state['task'], state['history'])
+    row = report(wake, data, state['task'], state['history'], state['config']['batch_size'])
     row.update(epoch=state['epoch'], train=state['train'], validation=state['validation'],
                smoke=data.smoke, occupied_slots=int((wake.count > 0).sum()),
                splits=int((wake.parents >= 0).sum()))
@@ -245,6 +253,8 @@ def run(args):
     device = torch.device(args.device)
     if device.type == 'cuda' and not torch.cuda.is_available():
         raise ValueError('CUDA unavailable. Use --device cpu')
+    if args.batch_size is not None and args.batch_size < 1:
+        raise ValueError('--batch-size must be positive')
     if args.eval_only and not args.resume:
         raise ValueError('--eval-only requires --resume')
     state = None
@@ -253,6 +263,8 @@ def run(args):
         if state.get('format') != 'hws-cl-v1':
             raise ValueError('Expected a THP-HWS-FFN CL checkpoint')
         cfg = SimpleNamespace(**state['config'])
+        if args.batch_size is not None:
+            cfg.batch_size = args.batch_size
         if args.rank is not None and args.rank != cfg.rank:
             raise ValueError(f'Checkpoint projector rank is {cfg.rank}, requested {args.rank}. '
                              'Use a new run to change the projector rank.')
@@ -261,7 +273,7 @@ def run(args):
     else:
         cfg = SimpleNamespace(**{k:v for k,v in vars(args).items()
                                 if k not in ('data', 'out', 'device', 'resume', 'until', 'eval_only')})
-        for name, full, quick in [('epochs', 30, 2), ('width', 64, 32), ('layers', 4, 1),
+        for name, full, quick in [('batch_size', 16, 16), ('epochs', 30, 2), ('width', 64, 32), ('layers', 4, 1),
                                   ('heads', 4, 2), ('rank', 8, 4), ('slots', 16, 4)]:
             if getattr(cfg, name) is None:
                 setattr(cfg, name, quick if cfg.smoke else full)
@@ -302,20 +314,28 @@ def run(args):
         raise FileExistsError('Existing run. Use --resume or choose another --out')
     checkpoint.mkdir(parents=True, exist_ok=True)
     print(f'THP-HWS-FFN | {device} | tasks {start}–{end} | projector rank={cfg.rank} | '
-          f'smoke={cfg.smoke} | {out}', flush=True)
+          f'batch size={cfg.batch_size} | smoke={cfg.smoke} | {out}', flush=True)
     if state:
         history = state['history'] + [evaluate(state, wake, data)]
         save(out / 'metrics.json', history)
     for task in range(start, end+1):
         if task == 0:
             wake, sleep, train = bootstrap(data, cfg, device, checkpoint)
+        # Cache only frozen features within this task. Reread the live memory
+        # and recompute predictions, losses and gradients on every pass.
+        prepared = None
+        if task:
+            streams = data.split(task, 'train')
+            if cfg.batch_size > 1:
+                prepared = list(batches(wake, streams, cfg.batch_size))
+        validation = list(batches(wake, data.split(task, 'validation'), cfg.batch_size))
         passes = cfg.passes if task else 1
         best = math.inf
         name = checkpoint / f'task_{task:02d}_best.pt'
         for epoch in range(1, passes+1):
             if task:
-                train = online_pass(wake, sleep, data.split(task, 'train'))
-            val = score(wake, data.split(task, 'validation'))
+                train = online_pass(wake, sleep, streams, cfg.batch_size, prepared=prepared)
+            val = score_batches(wake, validation)
             state = dict(format='hws-cl-v1', config=vars(cfg), manifest_sha256=data.digest,
                          task=task, epoch=epoch, wake=wake.state_dict(), sleep=sleep.state_dict(),
                          train=train, validation=val, history=history)
@@ -346,7 +366,8 @@ def parser():
     p.add_argument('--smoke', action='store_true', help='Small model, 4 training streams and 1 per eval split')
     p.add_argument('--epochs', type=int, help='THP pretraining epochs on task 00')
     p.add_argument('--passes', type=int, default=50, help='Epochs per task after task 00 (default: %(default)s)')
-    p.add_argument('--batch-size', type=int, default=16)
+    p.add_argument('--batch-size', type=int,
+                   help='Training and scoring streams per batch (default 16). Use 1 for serial Wake.')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--width', type=int)
     p.add_argument('--heads', type=int)

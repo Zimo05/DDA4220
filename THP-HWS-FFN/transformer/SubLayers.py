@@ -67,7 +67,7 @@ class MultiHeadAttention(nn.Module):
 
 
 class WakeSleepProjection(nn.Module):
-    """Frozen W2 plus a shared low-rank correction for one active stream."""
+    """Frozen W2 and low-rank bases with a shared or per-sequence core."""
 
     def __init__(self, base, U, V, slots=0):
         super().__init__()
@@ -84,9 +84,16 @@ class WakeSleepProjection(nn.Module):
         episodic = torch.einsum('i,ijk->jk', self.alpha, self.C_epi)
         return self.C_sem + episodic + self.C_wm
 
-    def forward(self, x):
-        # Apply U C V^T without materializing a full d x m update.
-        return self.base(x) + (x @ self.V) @ self.effective_core().mT @ self.U.T
+    def correction(self, z, core):
+        """Apply a [r,r] or [B,r,r] core to projected features [B,T,r]."""
+        if core.ndim == 3 and (z.ndim != 3 or core.size(0) != z.size(0)):
+            raise ValueError('Expected one memory core per sequence')
+        return (z @ core.transpose(-1, -2)) @ self.U.T
+
+    def forward(self, x, core=None):
+        if core is None:
+            core = self.effective_core()
+        return self.base(x) + self.correction(x @ self.V, core)
 
     @torch.no_grad()
     def reset_stream(self):

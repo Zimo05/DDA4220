@@ -6,10 +6,15 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
-from Continual import Benchmark, pair, parser, read_sequences, restore, run, score
+from Continual import Benchmark, online_pass, pair, parser, read_sequences, restore, run, score
+from transformer.Batch import batches, train_batch
+from transformer.Models import ProjectionFeatures
+from transformer.Sleep import admit_batch
+from Utils import causal_nll
 
 
 class ContinualTest(unittest.TestCase):
@@ -69,11 +74,144 @@ class ContinualTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'bad.csv:2'):
                 read_sequences(path, 3)
 
+    def _initial(self):
+        self.execute('initial', '--until', '0')
+        state = torch.load(self.root/'initial/checkpoint/task_00_best.pt', weights_only=True)
+        return state, SimpleNamespace(**state['config']), Benchmark(self.root).split(1, 'train')
+
+    def test_parallel_scoring_matches_scalar_windows(self):
+        state, cfg, streams = self._initial()
+        wake, _ = restore(state, 3, cfg, 'cpu')
+        # Include a hierarchy, empty slots, short prefixes and a partial last batch.
+        wake.parents[0] = 0
+        wake.centers[0].normal_()
+        wake.branches[0].normal_(std=.03)
+        wake.owner[:2] = torch.tensor([1, 2])
+        wake.count[:2] = 1
+        wake.memory.C_epi[:2].normal_(std=.05)
+        streams = streams + [streams[0][:2]]
+        zero = torch.zeros_like(wake.memory.C_wm)
+        losses, errors, hits = [], [], []
+        with torch.no_grad():
+            for stream in streams:
+                t, k = map(torch.tensor, pair(stream))
+                for i in range(1, len(t)):
+                    h, logits, gap, *_ = wake._predict(t[:i], k[:i], zero, zero)
+                    losses.append(causal_nll(wake.model, h, t[None, i-1:i+1], k[None, i-1:i+1]).item())
+                    errors.append((gap - (t[i] - t[i-1])).item())
+                    hits.append(int(logits.argmax() == k[i]-1))
+        stats = score(wake, streams, batch_size=2)
+        self.assertEqual(stats['transitions'], len(losses))
+        self.assertAlmostEqual(stats['nll'], sum(losses)/len(losses), places=5)
+        self.assertAlmostEqual(stats['mae'], sum(map(abs, errors))/len(errors), places=5)
+        self.assertAlmostEqual(stats['accuracy'], sum(hits)/len(hits))
+
+    def test_independent_fast_weights_and_padding(self):
+        state, cfg, streams = self._initial()
+        # Before the first candidate, the batched loss must match independent
+        # single-stream Wake runs starting from the same persistent memory.
+        short = [streams[0][:4], streams[1][:2]]
+        expected = 0.
+        for stream in short:
+            single, _ = restore(state, 3, cfg, 'cpu')
+            for t, k in zip(*pair(stream)):
+                result = single.step(t, k)
+                if result is not None:
+                    expected += result['nll'].item()
+        wake, sleep = restore(state, 3, cfg, 'cpu')
+        before = wake.clock.item()
+        loss, n, writes = train_batch(wake, *next(batches(wake, short, 2)))
+        self.assertEqual(n, 4)
+        self.assertAlmostEqual(loss.item(), expected, places=5)
+        self.assertFalse(writes)
+        self.assertEqual(wake.clock.item() - before, n)
+        stats = online_pass(wake, sleep, streams + short[:1], batch_size=2)
+        self.assertEqual(stats['transitions'], 22)
+        self.assertEqual(sum(stats['light'].values()), 2)
+        self.assertEqual(sum(stats['deep'].values()), 2)
+        serial = online_pass(wake, sleep, short, batch_size=1)
+        self.assertEqual(sum(serial['deep'].values()), 2)
+
+    def test_projection_and_gradient_match_full_forward(self):
+        state, cfg, streams = self._initial()
+        wake, _ = restore(state, 3, cfg, 'cpu')
+        t, k, _ = next(batches(wake, streams, 2))
+        features = wake.model.encode_before_projection(k[:, :-1], t[:, :-1])
+        self.assertEqual(features.projected.shape, (2, 11, 2))
+        core = torch.randn(2, 2, 2, requires_grad=True)
+        h = wake.model.apply_memory(features, core)
+        expected = wake._run(t[:, :-1], k[:, :-1], core)[0]
+        torch.testing.assert_close(h, expected)
+        grad, = torch.autograd.grad(causal_nll(wake.model, h, t, k).sum(), core)
+        for i in range(len(t)):
+            row = core[i].detach().requires_grad_()
+            h0 = wake._run(t[i, :-1], k[i, :-1], row)[0]
+            g, = torch.autograd.grad(causal_nll(wake.model, h0, t[i:i+1], k[i:i+1]).sum(), row)
+            torch.testing.assert_close(grad[i], g)
+        x = torch.randn(2, 7, cfg.width*4)
+        torch.testing.assert_close(wake.memory(x, core),
+                                   torch.stack([wake.memory(x[i], core[i]) for i in range(2)]))
+        self.assertEqual(wake.memory.C_wm.shape, (2, 2))
+
+    def test_padding_freezes_state_and_bank(self):
+        state, cfg, streams = self._initial()
+        wake, _ = restore(state, 3, cfg, 'cpu')
+        t, k, cached = next(batches(wake, [streams[0][:4], streams[1][:2]], 2))
+        valid, features, context = cached
+        local = wake.new_batch(t, k)
+        bank = {key: value.clone() for key, value in wake.state_dict().items()}
+        for i in range(3):
+            idx = torch.tensor([i, 3])
+            step = ProjectionFeatures(*(x[idx] for x in features))
+            loss, _ = wake.step_batch(local, i, step, context[idx])
+            current = [getattr(local, attr)[1].clone() for attr in
+                       ('C_wm', 'grad_ema', 'mean', 'var', 'steps', 'alpha')]
+            if i == 0:
+                saved = current
+            else:
+                self.assertEqual(loss[1].item(), 0.)
+                self.assertTrue(all(torch.equal(a, b) for a, b in zip(current, saved)))
+        self.assertTrue(torch.equal(local.steps, valid.sum(1)))
+        self.assertTrue(all(torch.equal(wake.state_dict()[key], v) for key, v in bank.items()))
+
+    def test_ordered_admission_uses_live_bank(self):
+        state, cfg, streams = self._initial()
+        wake, _ = restore(state, 3, cfg, 'cpu')
+        t, k, _ = next(batches(wake, streams, 2))
+        local = wake.new_batch(t, k)
+        local.steps.copy_(k.ne(0).sum(1) - 1)
+        wake.count.zero_()
+        wake.write.weight.zero_()
+        # First row creates the only slot. The second can now merge into it.
+        wake.write.bias.copy_(torch.tensor([2., 3., 1., 0.]))
+        q = torch.ones(2, wake.keys.size(1))
+        gains = {cfg.validation_size: (torch.ones(2), torch.ones(2))}
+        actions = admit_batch(wake, local, torch.arange(2), torch.tensor([4, 4]),
+                              torch.zeros_like(local.C_wm), q, torch.ones(2), gains)
+        self.assertEqual(actions, {'create': 1, 'merge': 1})
+        self.assertEqual(wake.count[0], 2)
+
+    def test_time_steps_parallel_and_reuse_frozen_features(self):
+        state, cfg, streams = self._initial()
+        wake, _ = restore(state, 3, cfg, 'cpu')
+        short = [streams[i % 2][:4] for i in range(32)]
+        with patch.object(wake.model, 'encode_before_projection',
+                          wraps=wake.model.encode_before_projection) as encoder:
+            batch = next(batches(wake, short, 32))
+            self.assertEqual(encoder.call_count, 1)
+            with patch.object(torch.autograd, 'grad', wraps=torch.autograd.grad) as grads:
+                for _ in range(2):
+                    _, count, _ = train_batch(wake, *batch)
+                    self.assertEqual(count, 96)
+                self.assertEqual(grads.call_count, 6)
+            self.assertEqual(encoder.call_count, 1)
+
     def test_continual_resume_and_read_only(self):
         rows = self.execute('full')
         self.assertEqual([len(row['tests']) for row in rows], [1, 2])
         self.assertEqual(rows[1]['train']['transitions'], 19)
-        self.assertEqual(sum(rows[1]['train']['deep'].values()), 2)
+        self.assertEqual(sum(rows[1]['train']['deep'].values()), 1)
+        self.assertEqual(sum(rows[1]['train']['light'].values()), 1)
         check = self.root/'full'/'checkpoint'
         source = str(check/'task_00_best.pt')
         self.assertEqual(rows, self.execute('second', '--resume', source))

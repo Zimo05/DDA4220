@@ -1,7 +1,37 @@
 """Replay-verified consolidation in the shared FFN memory coordinates."""
+from collections import Counter
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+@torch.no_grad()
+def admit_batch(wake, state, rows, ends, cores, queries, coherence, gains):
+    """Resolve independent candidate queues by stream index, then by window."""
+    actions = Counter()
+    lengths = state.steps.tolist()
+    busy_until = [0] * len(lengths)
+    for j, (row, end) in enumerate(zip(rows.tolist(), ends.tolist())):
+        # A deferred proposal blocks the next one for this stream only.
+        if end < busy_until[row]:
+            continue
+        q, core = queries[j], cores[j]
+        node = wake.route(q)
+        for age in (wake.validation, 2*wake.validation):
+            busy_until[row] = end + age
+            if end + age > lengths[row]:
+                break
+            absolute, marginal = gains[age]
+            features, target = wake.admission_features(
+                core, q, coherence[j], absolute[j], marginal[j], node)
+            window = slice(end-wake.window, end+age+1)
+            result = wake.admit(core, q, features, target, state.t[row, window],
+                                state.k[row, window], age)
+            actions[result['action']] += 1
+            if result['action'] != 'defer':
+                break
+    return actions
 
 
 def _center(cores, utility, temperature=1.):
@@ -79,16 +109,19 @@ class LightSleep(nn.Module):
         evaluation = slice(len(ids), None) if anchors else slice(None)
         # Freeze routing for paired replay. Working memory is excluded on both sides.
         offsets = torch.stack([wake.offset(node) for node in wake.owner[ids].tolist()])
-        alpha = torch.stack([wake.retrieve(wake.keys[i]) for i in ids]).detach()
+        nodes, _ = wake.route_batch(wake.keys[ids], wake.parents.tolist())
+        alpha = wake.retrieve_batch(wake.keys[ids], nodes).detach()
         retrieved = torch.einsum('ij,jkl->ikl', alpha[:, 1:], m.C_epi)
+        bank_loss = wake.prepare_replay(times, marks)
+        anchor_losses = [wake.prepare_replay(t, k) for t, k in anchors]
 
         def replay(shift):
             # After global rebasing only the null mass scales the effective change.
             mixed = offsets + retrieved + alpha[:, 0, None, None] * shift
-            ret = wake._loss(times, marks, mixed).mean()
-            sem = wake._loss(times, marks, offsets + shift).mean(-1)
+            ret = bank_loss(mixed).mean()
+            sem = bank_loss(offsets + shift).mean(-1)
             if anchors:
-                extra = torch.stack([wake._loss(t, k, shift).mean() for t, k in anchors])
+                extra = torch.stack([loss(shift).mean() for loss in anchor_losses])
                 sem = torch.cat([sem, extra])
             return ret, sem
 
@@ -173,23 +206,22 @@ class DeepSleep:
             delta = torch.stack([d for d, _ in children])
             offset = wake.offset(node)
             t, k = wake.anchor_t[ids], wake.anchor_k[ids]
-            parent = wake._loss(t, k, offset).mean(-1)
-            child = wake._loss(t, k, offset + delta[labels]).mean(-1)
+            bank_loss = wake.prepare_replay(t, k)
+            parent = bank_loss(offset).mean(-1)
+            child = bank_loss(offset + delta[labels]).mean(-1)
             gain = (parent - child).mean() - self.complexity * (centers.numel() + delta.numel())
             if not gain.isfinite() or gain <= best_gain or any(child[p].mean() >= parent[p].mean() for p in parts):
                 continue
 
             # Replay with child-local routing and rebased residuals before touching the tree.
-            before, after = [], []
-            for q, side in zip(keys, labels):
-                mask = torch.zeros_like(wake.count, dtype=torch.bool)
-                mask[ids] = labels == side
-                old = wake.retrieve(q, node)[1:][ids]
-                new = wake.retrieve(q, node, mask)[1:][ids]
-                before.append(torch.einsum('i,ijk->jk', old, cores))
-                after.append(delta[side] + torch.einsum('i,ijk->jk', new, cores - delta[side]))
-            drift = (wake._loss(t, k, offset + torch.stack(after))
-                     - wake._loss(t, k, offset + torch.stack(before))).mean()
+            mask = torch.zeros(len(ids), len(wake.count), dtype=torch.bool, device=keys.device)
+            mask[:, ids] = labels[:, None] == labels[None, :]
+            nodes = wake.owner[ids]
+            old = wake.retrieve_batch(keys, nodes)[:, 1:][:, ids]
+            new = wake.retrieve_batch(keys, nodes, mask)[:, 1:][:, ids]
+            before = torch.einsum('bm,mij->bij', old, cores)
+            after = delta[labels] + torch.einsum('bm,mij->bij', new, cores - delta[labels])
+            drift = (bank_loss(offset + after) - bank_loss(offset + before)).mean()
             if drift.isfinite() and drift <= self.eps_ret:
                 best = node, ids, centers, labels, delta, drift
                 best_gain = float(gain)

@@ -1,4 +1,5 @@
 import math
+from typing import NamedTuple
 import numpy as np
 import torch
 import torch.nn as nn
@@ -6,6 +7,13 @@ import torch.nn.functional as F
 
 import transformer.Constants as Constants
 from transformer.Layers import EncoderLayer
+from transformer.SubLayers import WakeSleepProjection
+
+
+class ProjectionFeatures(NamedTuple):
+    base: torch.Tensor       # residual + frozen W2 output
+    projected: torch.Tensor  # GELU(W1 x) @ V
+    mask: torch.Tensor
 
 
 def get_non_pad_mask(seq):
@@ -69,7 +77,7 @@ class Encoder(nn.Module):
         result[:, :, 1::2] = torch.cos(result[:, :, 1::2])
         return result * non_pad_mask
 
-    def forward(self, event_type, event_time, non_pad_mask):
+    def forward(self, event_type, event_time, non_pad_mask, *, before_last_ffn=False):
         """ Encode event sequences via masked self-attention. """
 
         # prepare attention masks
@@ -84,6 +92,10 @@ class Encoder(nn.Module):
 
         for enc_layer in self.layer_stack:
             enc_output += tem_enc
+            if before_last_ffn and enc_layer is self.layer_stack[-1]:
+                # The memory correction is downstream of the final attention block.
+                x, _ = enc_layer.slf_attn(enc_output, enc_output, enc_output, mask=slf_attn_mask)
+                return x * non_pad_mask
             enc_output, _ = enc_layer(
                 enc_output,
                 non_pad_mask=non_pad_mask,
@@ -168,6 +180,28 @@ class Transformer(nn.Module):
 
         # prediction of next event type
         self.type_predictor = Predictor(d_model, num_types)
+
+    @torch.no_grad()
+    def encode_before_projection(self, event_types, event_times, *, last_only=False):
+        """Compute the memory-independent path of the calibrated CL model once."""
+        ffn = self.encoder.layer_stack[-1].pos_ffn
+        if (self.training or self.rnn is not None or ffn.normalize_before
+                or not isinstance(ffn.w_2, WakeSleepProjection)):
+            raise ValueError('Expected calibrated post-LN THP in eval mode without LSTM')
+        mask = get_non_pad_mask(event_types)
+        x = self.encoder(event_types, event_times, mask, before_last_ffn=True)
+        if last_only:
+            x, mask = x[:, -1:], mask[:, -1:]
+        u = F.gelu(ffn.w_1(x))
+        return ProjectionFeatures(x + ffn.w_2.base(u), u @ ffn.w_2.V, mask)
+
+    def apply_memory(self, features, effective_core=None):
+        """Read the base representation or apply the given core before post-LN."""
+        ffn = self.encoder.layer_stack[-1].pos_ffn
+        x = features.base
+        if effective_core is not None:
+            x = x + ffn.w_2.correction(features.projected, effective_core)
+        return ffn.layer_norm(x) * features.mask
 
     def forward(self, event_type, event_time):
         """
