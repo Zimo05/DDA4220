@@ -17,7 +17,7 @@ bash run.sh --cl --device cuda --bf16 --rank 8
 
 ### 选择投影秩
 
-新训练需要显式指定 rank。单个 rank 用 `--rank`，多个 rank 用 `--ranks` 或重复传入 `--rank`。脚本按命令中的顺序运行。
+CL 默认使用 `d_model=128`、`d_inner=512`、4 层、4 头。新训练需要显式指定 rank。单个 rank 用 `--rank`，多个 rank 用 `--ranks` 或重复传入 `--rank`。脚本按命令中的顺序运行。
 
 ```bash
 bash run.sh --cl --rank 8

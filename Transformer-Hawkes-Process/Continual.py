@@ -289,7 +289,8 @@ def parser():
     p.add_argument('--passes', type=int, default=50, help='Epochs per task after task 00 (default: %(default)s)')
     p.add_argument('--batch-size', type=int, default=16, help='Offline training and evaluation')
     p.add_argument('--seed', type=int, default=42)
-    p.add_argument('--width', type=int, default=256)
+    p.add_argument('--width', type=int, default=128,
+                   help='THP d_model (default %(default)s), d_inner = 4 * d_model')
     p.add_argument('--heads', type=int, default=4)
     p.add_argument('--layers', type=int, default=4)
     p.add_argument('--lr', type=float, default=1e-4, help='Offline Adam learning rate')

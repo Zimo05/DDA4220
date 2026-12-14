@@ -309,7 +309,8 @@ def parser():
     p.add_argument('--batch-size', type=int,
                    help='Training and scoring streams per batch (default 16). Use 1 for serial Wake.')
     p.add_argument('--seed', type=int, default=42)
-    p.add_argument('--width', type=int, default=256)
+    p.add_argument('--width', type=int, default=128,
+                   help='THP d_model (default %(default)s), d_inner = 4 * d_model')
     p.add_argument('--heads', type=int, default=4)
     p.add_argument('--layers', type=int, default=4)
     p.add_argument('--projector-rank', '--rank', dest='rank', type=int, metavar='R',

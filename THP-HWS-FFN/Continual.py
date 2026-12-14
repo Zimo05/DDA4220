@@ -20,6 +20,8 @@ from transformer.Sleep import DeepSleep, LightSleep
 from transformer.SubLayers import WakeSleepProjection
 from transformer.Wake import WakeController
 
+DEFAULT_WIDTH = 128
+
 
 def read_sequences(path, num_types):
     """CL-core-v2 CSV to the original THP event dictionaries, still zero-based."""
@@ -263,6 +265,12 @@ def run(args):
         if state.get('format') != 'hws-cl-v1':
             raise ValueError('Expected a THP-HWS-FFN CL checkpoint')
         cfg = SimpleNamespace(**state['config'])
+        expected_width = args.width
+        if expected_width is None and not (args.eval_only or cfg.smoke):
+            expected_width = DEFAULT_WIDTH
+        if expected_width is not None and cfg.width != expected_width:
+            raise ValueError(f'Checkpoint d_model is {cfg.width}, requested {expected_width}. '
+                             'Use a matching checkpoint or start a new run.')
         if args.batch_size is not None:
             cfg.batch_size = args.batch_size
         if args.rank is not None and args.rank != cfg.rank:
@@ -273,7 +281,7 @@ def run(args):
     else:
         cfg = SimpleNamespace(**{k:v for k,v in vars(args).items()
                                 if k not in ('data', 'out', 'device', 'resume', 'until', 'eval_only')})
-        for name, full, quick in [('batch_size', 16, 16), ('epochs', 30, 2), ('width', 64, 32), ('layers', 4, 1),
+        for name, full, quick in [('batch_size', 16, 16), ('epochs', 30, 2), ('width', DEFAULT_WIDTH, 32), ('layers', 4, 1),
                                   ('heads', 4, 2), ('rank', 8, 4), ('slots', 16, 4)]:
             if getattr(cfg, name) is None:
                 setattr(cfg, name, quick if cfg.smoke else full)
@@ -303,8 +311,11 @@ def run(args):
         start = state['task'] + 1
         if args.resume.name != f'task_{start-1:02d}_best.pt' or start > end:
             raise ValueError('Resume from task_XX_best.pt with a later --until, or use --eval-only')
-    out = args.out or (args.resume.parent.parent if state else
-                       Path('runs/smoke' if cfg.smoke else 'runs/cl'))
+    root = Path('runs') / ('smoke' if cfg.smoke else f'dmodel_{cfg.width}')
+    out = args.out or (args.resume.parent.parent if state else root / f'rank_{cfg.rank}')
+    for part in out.parts:
+        if part.startswith('dmodel_') and part[7:].isdigit() and int(part[7:]) != cfg.width:
+            raise ValueError(f'Output folder {part} conflicts with d_model={cfg.width}')
     checkpoint = out / 'checkpoint'
     same_run = state and args.resume.resolve().parent == checkpoint.resolve()
     if same_run:
@@ -313,7 +324,8 @@ def run(args):
     elif any(checkpoint.glob('*.pt')) or (out/'metrics.json').exists():
         raise FileExistsError('Existing run. Use --resume or choose another --out')
     checkpoint.mkdir(parents=True, exist_ok=True)
-    print(f'THP-HWS-FFN | {device} | tasks {start}–{end} | projector rank={cfg.rank} | '
+    print(f'THP-HWS-FFN | {device} | tasks {start}–{end} | d_model={cfg.width} | '
+          f'd_inner={4*cfg.width} | projector rank={cfg.rank} | '
           f'batch size={cfg.batch_size} | smoke={cfg.smoke} | {out}', flush=True)
     if state:
         history = state['history'] + [evaluate(state, wake, data)]
@@ -358,7 +370,7 @@ def run(args):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--data', type=Path, default=Path('data/hm_continual_v2'))
-    p.add_argument('--out', type=Path, help='Output directory (default runs/cl or runs/smoke)')
+    p.add_argument('--out', type=Path, help='Output directory (default runs/dmodel_<width>/rank_<r> or runs/smoke/rank_<r>)')
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     p.add_argument('--resume', type=Path, help='Restore config and state from task_XX_best.pt')
     p.add_argument('--eval-only', action='store_true')
@@ -369,7 +381,7 @@ def parser():
     p.add_argument('--batch-size', type=int,
                    help='Training and scoring streams per batch (default 16). Use 1 for serial Wake.')
     p.add_argument('--seed', type=int, default=42)
-    p.add_argument('--width', type=int)
+    p.add_argument('--width', type=int, help=f'THP d_model (default {DEFAULT_WIDTH}, smoke 32), d_inner = 4 * d_model')
     p.add_argument('--heads', type=int)
     p.add_argument('--layers', type=int)
     p.add_argument('--projector-rank', '--rank', dest='rank', type=int, metavar='R',

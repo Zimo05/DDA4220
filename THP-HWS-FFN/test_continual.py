@@ -52,6 +52,19 @@ class ContinualTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             return run(args)
 
+    def test_full_rank_sweep_uses_one_backbone_width(self):
+        for rank in (2, 4, 6, 8, 16):
+            with self.subTest(rank=rank):
+                args = parser().parse_args(['--data', str(self.root), '--device', 'cpu',
+                                            '--out', str(self.root / f'rank_{rank}'),
+                                            '--rank', str(rank), '--epochs', '1', '--until', '0'])
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    run(args)
+                state = torch.load(args.out/'checkpoint/task_00_best.pt', weights_only=True)
+                projection = 'model.encoder.layer_stack.3.pos_ffn.w_2.'
+                self.assertEqual(state['wake'][projection+'U'].shape, (128, rank))
+                self.assertEqual(state['wake'][projection+'V'].shape, (512, rank))
+
     def test_projector_rank(self):
         self.execute('rank3', '--projector-rank', '3', '--until', '0')
         path = self.root/'rank3'/'checkpoint'/'task_00_best.pt'
@@ -63,6 +76,10 @@ class ContinualTest(unittest.TestCase):
         self.assertEqual(state['wake'][mem+'C_wm'].shape, (3, 3))
         with self.assertRaisesRegex(ValueError, 'Checkpoint projector rank'):
             self.execute('mismatch', '--resume', str(path), '--rank', '2')
+        with self.assertRaisesRegex(ValueError, 'Checkpoint d_model'):
+            self.execute('wrong_width', '--resume', str(path), '--rank', '3', '--width', '128')
+        with self.assertRaisesRegex(ValueError, 'Output folder'):
+            self.execute('dmodel_128/rank_2')
 
     def test_csv(self):
         data = Benchmark(self.root)

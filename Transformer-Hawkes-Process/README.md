@@ -24,7 +24,7 @@ bash run.sh --cl --device cpu --resume runs/part/checkpoint/task_09_best.pt --ev
 python3 -m unittest discover -s tests -v
 ```
 
-- 默认使用 4 层、4 头、宽度 256、FFN 1024 的原版 THP，关闭可选 LSTM，与 WS-THP-RES 的 THP 主干一致。种子为 42。CUDA 可用时可指定 `--device cuda`，可选 `--bf16` 仅用于离线前向。
+- 默认使用 4 层、4 头、宽度 128、FFN 512 的原版 THP，关闭可选 LSTM，与 WS-THP-RES 的 THP 主干一致。种子为 42。CUDA 可用时可指定 `--device cuda`，可选 `--bf16` 仅用于离线前向。
 - Task 00 训练 30 轮，batch size 16，Adam 学习率 1e-4，每 10 轮减半。目标为因果 NLL、类型交叉熵（标签平滑 0.1）与时间间隔平方误差除以 100 三者之和。CL 入口沿用 WS-THP-RES 的 32 点中点积分，对全部类型求和，只统计非填充的下一事件转移。原版单任务损失保留在 `Utils.py`。
 - Task 01–09 从上一任务验证 NLL 最低的权重开始。默认每个任务训练 50 轮（`--passes 50`），每轮按文件顺序逐流遍历一次，每条流独立重置历史。每轮结束后验证，跑满 50 轮后恢复验证 NLL 最低的权重再进入下一任务。每次只输入已观测前缀，记录下一事件的更新前 NLL，再用该次 NLL 对主干和强度头做一步无动量 SGD。默认 `--online-lr 1e-4`，梯度范数上限 1，关闭 dropout。类型和时间预测头不直接接收在线梯度。无经验回放、WSRB 或 Wake/Sleep。更改 `--passes` 会改变数据曝光次数。逐事件重算前缀和反向传播可能较慢。
 - 仅使用 train 更新，val 选择权重。任务结束后只读评估所有已见 test 和全部 8 组 anchors。每个任务的 `checkpoint/task_XX_best.pt` 和 `task_XX_last.pt` 保存权重、配置和历史。跨任务续训使用 best 文件及其中的配置，数据须保持不变。新实验使用不同的输出目录。

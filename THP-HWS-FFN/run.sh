@@ -9,25 +9,32 @@ if [[ $# == 0 || ( ${1:-} == -* && ${1:-} != --single ) ]]; then
     if [[ -x .venv/bin/python ]]; then python_bin=.venv/bin/python; fi
     export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
     python_bin=${PYTHON:-$python_bin}
-    root=runs
+    width=128
+    root=runs/dmodel_$width
     resume=0
+    eval_only=0
+    smoke=0
     for arg in "$@"; do
         case "$arg" in
             --help|-h)
                 echo 'Select ranks with --rank 8, repeated --rank flags, or --ranks 8 4.'
                 exec "$python_bin" Continual.py --help ;;
-            --resume|--resume=*|--eval-only) resume=1 ;;
-            --smoke) root=runs/smoke ;;
+            --resume|--resume=*) resume=1 ;;
+            --eval-only) resume=1; eval_only=1 ;;
+            --smoke) root=runs/smoke; smoke=1 ;;
         esac
     done
 
     ranks=()
     args=(Continual.py)
     out=
+    requested_width=
     while (( $# )); do
         case "$1" in
             --out) out=${2:?Missing output directory}; shift ;;
             --out=*) out=${1#*=} ;;
+            --width) requested_width=${2:?Missing width}; shift ;;
+            --width=*) requested_width=${1#*=} ;;
             --rank|--projector-rank) ranks+=("${2:?Missing rank}"); shift ;;
             --rank=*|--projector-rank=*) ranks+=("${1#*=}") ;;
             --ranks)
@@ -45,6 +52,19 @@ if [[ $# == 0 || ( ${1:-} == -* && ${1:-} != --single ) ]]; then
         esac
         shift
     done
+
+    if (( ! smoke && ! eval_only )); then
+        if [[ -n $requested_width && $requested_width != "$width" ]]; then
+            echo "FFN CL uses d_model=$width for all ranks. Remove --width $requested_width." >&2
+            exit 2
+        fi
+        if (( ! resume )); then requested_width=$width; fi
+        if [[ /$out/ =~ /dmodel_([0-9]+)/ && ${BASH_REMATCH[1]} != "$width" ]]; then
+            echo "Choose an output directory matching d_model=$width." >&2
+            exit 2
+        fi
+    fi
+    if [[ -n $requested_width ]]; then args+=(--width "$requested_width"); fi
 
     if (( ${#ranks[@]} == 0 )); then
         if (( ! resume )); then
@@ -75,7 +95,9 @@ if [[ $# == 0 || ( ${1:-} == -* && ${1:-} != --single ) ]]; then
 
     for rank in "${ranks[@]}"; do
         dir="${out:-$root}/rank_$rank"
-        if [[ ${#ranks[@]} == 1 && -n $out ]]; then dir=$out; fi
+        if [[ ${#ranks[@]} == 1 && -n $out && /${out%/} != */dmodel_$width ]]; then
+            dir=$out
+        fi
         if [[ -e "$dir/metrics.json" || -e "$dir/checkpoint" ]]; then
             echo "Results exist in $dir. Use a new --out or --resume with a checkpoint." >&2
             exit 1

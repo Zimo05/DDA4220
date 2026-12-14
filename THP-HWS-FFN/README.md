@@ -18,7 +18,7 @@ bash run.sh --cl --rank 8
 bash run.sh --cl --help
 ```
 
-`--smoke` 用每个任务的前 4 条训练流，每份验证、测试和 anchor 文件各取第 1 条，预训练 2 轮，宽度 32、1 层、2 头、4 个槽。结果仅用于调试，按秩写入 `runs/smoke/rank_<r>/`。正式运行默认预训练 30 轮，宽度 64、4 层、4 头、16 个槽，不启用 LSTM。用 `--device cpu` 或 `--device cuda` 指定设备。
+`--smoke` 用每个任务的前 4 条训练流，每份验证、测试和 anchor 文件各取第 1 条，预训练 2 轮，宽度 32、1 层、2 头、4 个槽。结果仅用于调试，按秩写入 `runs/smoke/rank_<r>/`。正式运行默认预训练 30 轮，宽度 128、FFN 隐藏维度 512、4 层、4 头、16 个槽，不启用 LSTM。用 `--device cpu` 或 `--device cuda` 指定设备。
 
 ### 选择投影秩
 
@@ -30,9 +30,9 @@ bash run.sh --cl --ranks 8 2 16
 bash run.sh --cl --rank 4 --rank 6 --out runs/exp2
 ```
 
-默认每个 rank 写入 `runs/rank_<r>/`，其中包含 `metrics.json`、`checkpoint/` 和 `train.log`。指定 `--out` 时，单个 rank 使用给出的目录，多个 rank 各自在该目录下创建 `rank_<r>/`。
+正式训练时，`run.sh --cl` 对所有 rank 固定使用 `d_model=128` 和 `d_inner=512`，每个 rank 默认写入 `runs/dmodel_128/rank_<r>/`。指定 `--out` 时，多个 rank 或以 `dmodel_128` 结尾的目录会创建 `rank_<r>/` 子目录，其他单 rank 实验直接使用给出的目录。
 
-`--projector-rank` 和 `--rank` 等价。秩 r 为 1 到 `--width` 之间的整数。直接运行 `Continual.py` 时正式配置默认 8，`--smoke` 默认 4。U、V 各有 r 列，工作记忆核心为 r × r。续训和只读评估会自动使用检查点中的秩。更换秩时请新开实验并指定新输出目录。
+`--projector-rank` 和 `--rank` 等价。秩 r 为 1 到 `--width` 之间的整数。直接运行 `Continual.py` 时正式配置默认 8，`--smoke` 默认 4。U、V 各有 r 列，工作记忆核心为 r × r。正式续训时会校验检查点宽度，拒绝误用其他维度的权重。只读评估仍可使用原宽度加载旧实验。更换秩时请新开实验并指定新输出目录。
 
 ### 数据与更新
 

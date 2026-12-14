@@ -44,12 +44,18 @@ def _features(wake, times, marks):
 
 
 @torch.no_grad()
+def frozen_hidden(wake, features, context):
+    """Apply persistent memory to causal windows with zero working memory."""
+    zero = wake.memory.C_wm.new_zeros(len(context), *wake.memory.C_wm.shape)
+    _, offset, _, retrieved = wake.read_batch(context, zero, wake.parents.tolist())
+    return wake.model.apply_memory(features, wake.memory.C_sem + offset + retrieved)
+
+
+@torch.no_grad()
 def score_batch(wake, t, k, cached):
     """Score all valid windows together, without transient state or writes."""
     valid, features, context = cached
-    zero = wake.memory.C_wm.new_zeros(len(context), *wake.memory.C_wm.shape)
-    _, offset, _, retrieved = wake.read_batch(context, zero, wake.parents.tolist())
-    h = wake.model.apply_memory(features, wake.memory.C_sem + offset + retrieved)
+    h = frozen_hidden(wake, features, context)
     times, marks = t.unfold(1, 2, 1)[valid], k.unfold(1, 2, 1)[valid]
     loss = causal_nll(wake.model, h, times, marks)
     error = wake.model.time_predictor.linear(h)[:, 0, 0] - times.diff(dim=1)[:, 0]
