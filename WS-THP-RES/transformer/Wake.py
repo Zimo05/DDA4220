@@ -1,4 +1,4 @@
-"""Prequential WS-THP. One controller owns the state of one live stream."""
+"""Prequential WS-THP. A shared persistent bank with stream-local working memory."""
 import math
 from collections import deque
 from dataclasses import dataclass
@@ -53,9 +53,9 @@ class WakeController:
         self.anchors = [deque(maxlen=replay_size) for _ in range(len(self.usage))]
         self.reset_stream()
 
-    def reset_stream(self):
+    def reset_stream(self, batch_size=1):
         """Discard transient state. Keep the bank, counts and admission anchors."""
-        self.working = WorkingMemory(self.block, 1)
+        self.working = WorkingMemory(self.block, batch_size)
         self.cache = [None] * len(self.model.encoder.layer_stack)
         self.recurrent = self.ema = self.pending = None
         self.mean, self.variance = None, 1.
@@ -84,6 +84,9 @@ class WakeController:
         b = self.block
         sem = base + F.linear(v, b.S)
         hidden = b.finish(x, sem, b.episodic(v, weights), work)
+        return self._output(hidden, recurrent)
+
+    def _output(self, hidden, recurrent):
         h = hidden.reshape(-1, 1, hidden.size(-1))
         state = None
         if self.model.rnn is not None:
@@ -102,8 +105,8 @@ class WakeController:
         return h[0], state
 
     @torch.no_grad()
-    def replay_scores(self, observations):
-        """Check full outputs and P-free NLL at identical, already observed contexts."""
+    def prepare_replay(self, observations, *, row=0):
+        """Pack fixed contexts once for the before/after checks of one E write."""
         contexts = [o.context for o in observations]
         x, base, v, weights = (torch.cat([getattr(c, key) for c in contexts], dim=1)
                                for key in ('x', 'base', 'v', 'weights'))
@@ -112,14 +115,25 @@ class WakeController:
             zero = x.new_zeros(1, 1, self.model.rnn.rnn.hidden_size)
             recurrent = tuple(torch.cat([zero if c.recurrent is None else c.recurrent[i]
                                          for c in contexts], dim=1) for i in (0, 1))
-        work = self.working.read(weights, v)
-        full, _ = self._readout(x, base, v, weights, recurrent, work)
-        persistent, _ = self._readout(x, base, v, weights, recurrent)
-        event, integral = Utils.interval_terms(
-            self.model, self.model.linear(persistent), torch.stack([c.start for c in contexts]),
-            torch.stack([o.end for o in observations]), torch.stack([o.mark for o in observations]),
-            self.samples)
-        return full, self.model.linear(full), integral - event
+        start = torch.stack([c.start for c in contexts])
+        end = torch.stack([o.end for o in observations])
+        mark = torch.stack([o.mark for o in observations])
+        sem = base + F.linear(v, self.block.S)
+
+        @torch.no_grad()
+        def score():
+            work = self.working.read(weights, v, row=row)
+            epi = self.block.episodic(v, weights)
+            full, _ = self._output(self.block.finish(x, sem, epi, work), recurrent)
+            persistent, _ = self._output(self.block.finish(x, sem, epi), recurrent)
+            event, integral = Utils.interval_terms(
+                self.model, self.model.linear(persistent), start, end, mark, self.samples)
+            return full, self.model.linear(full), integral - event
+        return score
+
+    def replay_scores(self, observations, *, row=0):
+        """Check full outputs and P-free NLL at identical, already observed contexts."""
+        return self.prepare_replay(observations, row=row)()
 
     @torch.enable_grad()
     def _predict(self, ctx):

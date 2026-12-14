@@ -11,8 +11,8 @@ Source code for [Transformer Hawkes Process (ICML 2020)](https://arxiv.org/abs/2
 # 快速检查全部 10 个任务
 bash run.sh --cl --smoke --rank 4 --passes 1
 
-# 完整训练，自动选择 CUDA 或 CPU
-bash run.sh --cl
+# 完整训练 rank 8，自动选择 CUDA 或 CPU
+bash run.sh --cl --rank 8
 
 # 查看参数
 bash run.sh --cl --help
@@ -20,17 +20,17 @@ bash run.sh --cl --help
 
 `--smoke` 用每个任务的前 4 条训练流，每份验证、测试和 anchor 文件各取第 1 条，预训练 2 轮，宽度 32、1 层、2 头、4 个槽。结果仅用于调试，按秩写入 `runs/smoke/rank_<r>/`。正式运行默认预训练 30 轮，宽度 64、4 层、4 头、16 个槽，不启用 LSTM。用 `--device cpu` 或 `--device cuda` 指定设备。
 
-### 批量运行不同投影秩
+### 选择投影秩
 
-`bash run.sh` 或 `bash run.sh --cl` 按 2、4、6、8、16 的顺序独立训练。每个秩完成全部指定任务后才开始下一个。结果分别写入 `runs/rank_2/` 到 `runs/rank_16/`，每个目录包含 `metrics.json`、`checkpoint/` 和 `train.log`。批量运行时，`--out runs/exp2` 会将各秩写入 `runs/exp2/rank_<r>/`。遇到已有结果或训练失败时，脚本停止。
-
-### 手动设置投影秩
-
-显式指定秩只运行一次。此时 `--out` 指定该次实验的完整输出目录。续训、只读评估和查看帮助也只执行一次。
+新训练需要显式指定 rank。单个 rank 用 `--rank`，多个 rank 用 `--ranks` 或重复传入 `--rank`。脚本按命令中的顺序运行。
 
 ```bash
-bash run.sh --cl --projector-rank 12 --out runs/hws-r12
+bash run.sh --cl --rank 8
+bash run.sh --cl --ranks 8 2 16
+bash run.sh --cl --rank 4 --rank 6 --out runs/exp2
 ```
+
+默认每个 rank 写入 `runs/rank_<r>/`，其中包含 `metrics.json`、`checkpoint/` 和 `train.log`。指定 `--out` 时，单个 rank 使用给出的目录，多个 rank 各自在该目录下创建 `rank_<r>/`。
 
 `--projector-rank` 和 `--rank` 等价。秩 r 为 1 到 `--width` 之间的整数。直接运行 `Continual.py` 时正式配置默认 8，`--smoke` 默认 4。U、V 各有 r 列，工作记忆核心为 r × r。续训和只读评估会自动使用检查点中的秩。更换秩时请新开实验并指定新输出目录。
 
@@ -47,8 +47,8 @@ bash run.sh --cl --projector-rank 12 --out runs/hws-r12
 # 单个秩，16 条流并行
 bash run.sh --cl --rank 8 --batch-size 16 --out runs/batch16/rank_8
 
-# 顺序运行五个秩，每批 32 条流
-bash run.sh --cl --batch-size 32 --out runs/batch32
+# 依次运行 rank 4 和 8，每批 32 条流
+bash run.sh --cl --ranks 4 8 --batch-size 32 --out runs/batch32
 ```
 
 同一批次的流在时间轴上因果更新，共享批次开始时的持久记忆。每个任务 128 条流时，批大小 16 对应每轮 8 次整合。批大小改变共享记忆写入与整合的频率，因此不同批大小的训练轨迹可能不同。使用 `--batch-size 1` 可保留原逐流训练方式。

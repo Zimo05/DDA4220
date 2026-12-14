@@ -2,11 +2,11 @@
 
 本项目在 CL-core-v2 合成 Hawkes 事件流上比较三种 Transformer Hawkes Process 持续学习方法。
 
-| 模型 | 更新方式 | 默认隐藏维度 | 脚本运行的投影秩 |
+| 模型 | 更新方式 | 默认隐藏维度 | 投影秩 |
 | --- | --- | ---: | ---: |
 | [THP](Transformer-Hawkes-Process/README.md) | 顺序微调主干和强度头 | 256 | 无 |
-| [WS-THP-RES](WS-THP-RES/README.md) | 低秩残差、检索与记忆整合 | 256 | 2、4、6、8、16 |
-| [THP-HWS-FFN](THP-HWS-FFN/README.md) | 分层记忆与 Wake/Sleep 控制器 | 64 | 2、4、6、8、16 |
+| [WS-THP-RES](WS-THP-RES/README.md) | 低秩残差、检索与记忆整合 | 256 | 命令行指定 |
+| [THP-HWS-FFN](THP-HWS-FFN/README.md) | 分层记忆与 Wake/Sleep 控制器 | 64 | 命令行指定 |
 
 ## 运行实验
 
@@ -16,13 +16,13 @@
 python3 -m pip install -r WS-THP-RES/requirements.txt
 
 bash Transformer-Hawkes-Process/run.sh --cl --device cpu
-bash WS-THP-RES/run.sh --cl --device cpu
-bash THP-HWS-FFN/run.sh --cl --device cpu
+bash WS-THP-RES/run.sh --cl --device cpu --rank 8
+bash THP-HWS-FFN/run.sh --cl --device cpu --ranks 4 8
 ```
 
 Task 00 默认预训练 THP 主干 30 轮，两个记忆模型还会执行各自的初始化。Task 01–09 各训练 50 轮，按验证集 NLL 选择最优检查点，依次传给下一任务。结果写入各模型目录下的 `runs/`。
 
-三个模型都支持 `--width` 和 `--passes`。两个记忆模型的脚本依次训练 5 个秩，分别在各自的 `runs/rank_<r>/` 下保存指标、检查点和日志。只跑一个秩时可指定 `--projector-rank 8`。比较相同主干宽度时，可给三个模型都传入 `--width 256`。重复实验请使用新的 `--out` 目录。
+三个模型都支持 `--width` 和 `--passes`。两个记忆模型需要在命令中指定 rank。用 `--rank 8` 跑单个 rank，或用 `--ranks 4 8` 依次跑指定的 rank。结果默认分别保存在各模型的 `runs/rank_<r>/` 下。比较相同主干宽度时，可给三个模型都传入 `--width 256`。重复实验请使用新的 `--out` 目录。
 
 ## 数据和来源
 

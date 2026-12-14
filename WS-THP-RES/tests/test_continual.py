@@ -6,11 +6,13 @@ import pickle
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
 from Continual import Benchmark, parser, run, score
-from Online import load_model
+from Online import load_model, run_stream
+from transformer.Batch import prepare_batch, run_batch
 from preprocess.Dataset import get_dataloader, load_split, read_sequences
 
 
@@ -50,6 +52,20 @@ class ContinualTests(unittest.TestCase):
                                     '--epochs', '2', '--passes', '2', *extra])
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return run(args)
+
+    def test_batch_size_selects_wake_and_reuses_only_frozen_features(self):
+        with patch('Continual.prepare_batch', wraps=prepare_batch) as prepare, \
+                patch('Continual.run_batch', wraps=run_batch) as batched, \
+                patch('Continual.run_stream', side_effect=AssertionError):
+            history = self.execute('batched', '--until', '1')
+        self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(batched.call_count, 2)
+        self.assertEqual(history[1]['train']['transitions'], 6)
+        ck = self.root/'batched/checkpoint/task_01_best.pt'
+        self.assertEqual(torch.load(ck, weights_only=True)['config']['batch_size'], 16)
+        with patch('Continual.run_stream', wraps=run_stream) as serial:
+            self.execute('serial', '--resume', str(ck), '--batch-size', '1')
+        self.assertEqual(serial.call_count, 4)
 
     def test_projector_rank(self):
         self.execute('rank5', '--projector-rank', '5', '--until', '0')

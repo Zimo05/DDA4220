@@ -41,20 +41,34 @@ class WorkingMemory:
         rows = torch.where(active >= 0)[0]
         self.adapters[rows, active[rows]] = values[rows]
 
-    def read(self, weights, v, *, override=None):
+    def read(self, weights, v, *, override=None, row=None):
         """Mix all P_m v with the E router, optionally differentiating one active P."""
-        batch, slots, dim, rank = self.adapters.shape
+        bank = self.adapters if row is None else self.adapters[row:row+1]
+        batch, slots, dim, rank = bank.shape
         if v.ndim != 3 or batch != v.size(0) or rank != v.size(-1):
             raise ValueError("Working memory must match the stream batch and rank")
         if weights.shape != (*v.shape[:2], slots):
             raise ValueError("Expected the full [batch, time, slots] probability tensor")
-        projected = torch.bmm(v, self.adapters.flatten(1, 2).transpose(1, 2))
+        projected = torch.bmm(v, bank.flatten(1, 2).transpose(1, 2))
         projected = projected.unflatten(-1, (slots, dim))
-        if override is not None:
+        if override is not None and isinstance(override[0], int):
+            # Keep the single-stream projection identical to the KV implementation.
             slot, p = override
-            # Replace one projection, retaining the contributions of all other slots.
             projected[:, :, slot, :] = F.linear(v, p)
-        return torch.einsum("btm,btmd->btd", weights, projected)
+            override = None
+        work = torch.einsum("btm,btmd->btd", weights, projected)
+        if override is None:
+            return work
+        active, p = override
+        if active.shape != (batch,) or p.shape != (batch, dim, rank):
+            raise ValueError("Expected slot ids [B] and working matrices [B,d,r]")
+        # A closed row has no winner. Never use -1 to index the last slot.
+        valid = active.ge(0)
+        safe = active.clamp_min(0)
+        old = bank[torch.arange(batch, device=v.device), safe]
+        delta = torch.bmm(v, (p - old).transpose(1, 2))
+        weight = weights.gather(-1, safe[:, None, None].expand(-1, v.size(1), 1))
+        return work + (weight * delta).masked_fill(~valid[:, None, None], 0.)
 
 
 class WakeSleepResidualBlock(PositionwiseFeedForward):

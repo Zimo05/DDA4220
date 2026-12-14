@@ -70,22 +70,28 @@ class Encoder(nn.Module):
         result[:, :, 1::2] = torch.cos(result[:, :, 1::2])
         return result * non_pad_mask
 
-    def forward(self, event_type, event_time, non_pad_mask, *, working=None, return_memory=False, semantic_only=False):
-        """ Encode event sequences via masked self-attention. """
-
-        # prepare attention masks
-        # slf_attn_mask is where we cannot look, i.e., the future and the padding
-        slf_attn_mask_subseq = get_subsequent_mask(event_type)
-        slf_attn_mask_keypad = get_attn_key_pad_mask(seq_k=event_type, seq_q=event_type)
-        slf_attn_mask_keypad = slf_attn_mask_keypad.type_as(slf_attn_mask_subseq)
-        slf_attn_mask = (slf_attn_mask_keypad + slf_attn_mask_subseq).gt(0)
-
-        tem_enc = self.temporal_enc(event_time, non_pad_mask)
-        enc_output = self.event_emb(event_type)
-
+    def _attention_inputs(self, event_type, event_time, non_pad_mask):
+        mask = (get_subsequent_mask(event_type).bool()
+                | get_attn_key_pad_mask(event_type, event_type))
+        temporal = self.temporal_enc(event_time, non_pad_mask)
+        x = self.event_emb(event_type)
         for layer in self.layer_stack[:-1]:
-            enc_output, _ = layer(enc_output + tem_enc, non_pad_mask, slf_attn_mask)
-        result = self.layer_stack[-1](enc_output + tem_enc, non_pad_mask, slf_attn_mask,
+            x, _ = layer(x + temporal, non_pad_mask, mask)
+        return x + temporal, mask
+
+    @torch.no_grad()
+    def frozen_context(self, event_type, event_time):
+        """All causal prefixes up to (but excluding) the adaptive final FFN."""
+        if self.training:
+            raise RuntimeError("Frozen context requires eval mode")
+        valid = get_non_pad_mask(event_type)
+        x, mask = self._attention_inputs(event_type, event_time, valid)
+        x, _ = self.layer_stack[-1].slf_attn(x, x, x, mask=mask)
+        return x * valid
+
+    def forward(self, event_type, event_time, non_pad_mask, *, working=None, return_memory=False, semantic_only=False):
+        x, mask = self._attention_inputs(event_type, event_time, non_pad_mask)
+        result = self.layer_stack[-1](x, non_pad_mask, mask,
                                      working=working, return_memory=return_memory, semantic_only=semantic_only)
         return (result[0], result[2]) if return_memory else result[0]
 

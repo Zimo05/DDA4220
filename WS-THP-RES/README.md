@@ -10,22 +10,22 @@
 python3 -m pip install -r requirements.txt
 python3 -c 'import torch; print(torch.cuda.get_device_name(0), torch.cuda.is_bf16_supported())'
 python3 -m unittest discover -s tests -v
-bash run.sh --cl --device cuda --bf16
+bash run.sh --cl --device cuda --bf16 --rank 8
 ```
 
 不使用混合精度时去掉 `--bf16`。默认在第一张可见 GPU 上运行。BF16 仅用于 Task 00 离线训练的前向计算。强度头似然、损失、模型权重、在线更新和等价性检查保留 FP32，部分统计量用 FP64 归约。Wake 合并门控、梯度、预测和有限性检查的标量回传，Light Sleep 合并效用和等价性检查的回传。逐事件因果更新仍保留路由决策和必要的同步。
 
-### 批量运行不同投影秩
+### 选择投影秩
 
-`bash run.sh` 或 `bash run.sh --cl` 按 2、4、6、8、16 的顺序独立训练。每个秩完成全部指定任务后才开始下一个。结果分别写入 `runs/rank_2/` 到 `runs/rank_16/`，每个目录包含 `metrics.json`、`checkpoint/` 和 `train.log`。批量运行时，`--out runs/exp2` 会将各秩写入 `runs/exp2/rank_<r>/`。遇到已有结果或训练失败时，脚本停止。
-
-### 手动设置投影秩
-
-显式指定秩只运行一次。此时 `--out` 指定该次实验的完整输出目录。续训、只读评估和查看帮助也只执行一次。
+新训练需要显式指定 rank。单个 rank 用 `--rank`，多个 rank 用 `--ranks` 或重复传入 `--rank`。脚本按命令中的顺序运行。
 
 ```bash
-bash run.sh --cl --projector-rank 12 --out runs/ws-r12
+bash run.sh --cl --rank 8
+bash run.sh --cl --ranks 8 2 16
+bash run.sh --cl --rank 4 --rank 6 --out runs/exp2
 ```
+
+默认每个 rank 写入 `runs/rank_<r>/`，其中包含 `metrics.json`、`checkpoint/` 和 `train.log`。指定 `--out` 时，单个 rank 使用给出的目录，多个 rank 各自在该目录下创建 `rank_<r>/`。
 
 `--projector-rank` 和 `--rank` 等价。秩 r 为 1 到 `--width` 之间的整数。直接运行 `Continual.py` 时默认 16。共享投影 A 输出 r 维特征，S 和每个槽的 E、P 矩阵形状为 d_model × r。续训和只读评估会自动使用检查点中的秩。更换秩时请新开实验并指定新输出目录。
 
@@ -34,8 +34,16 @@ bash run.sh --cl --projector-rank 12 --out runs/ws-r12
 默认读取 `data/hm_continual_v2/benchmark_manifest.json`，也可用 `--data` 指定包含该文件的目录。任务顺序、文件路径和类型数取自清单。每行 CSV 为一条独立流，时间保留原始起点，类型由 0–7 映射到 1–8，0 留给 padding。`Main.py` 和 `Online.py` 也支持把 `-data` 指向单个任务目录，例如 `data/hm_continual_v2/task_00`。其中 dev 对应 val.csv，原 PKL 入口仍可用。
 
 1. Task 00 是离线初始化阶段。仅用本任务的 train.csv 训练 THP，恢复验证 NLL 最低的主干并冻结，用同一训练集初始化键并训练 WSRB。默认两阶段各 30 轮，使用 `--epochs` 修改。
-2. Task 01–09 从上一任务的最佳持久状态开始。按文件顺序逐条处理 train.csv，冻结主干，通过 Wake、Light Sleep 和 Deep Sleep 更新记忆。默认每个任务训练 50 轮（`--passes 50`），每轮按原顺序完整遍历一次训练集。每轮结束后验证，跑满 50 轮后恢复验证 NLL 最低的状态再进入下一任务。
+2. Task 01–09 从上一任务的最佳持久状态开始。按文件顺序分批读取 train.csv，冻结主干，通过 Wake、Light Sleep 和 Deep Sleep 更新记忆。默认每个任务训练 50 轮（`--passes 50`），每轮按原顺序完整遍历一次训练集。每轮结束后验证，跑满 50 轮后恢复验证 NLL 最低的状态再进入下一任务。
 3. 每轮或每遍仅用 val.csv 选择最低 NLL。任务完成后，恢复最佳状态，再只读评估所有已见任务的 test.csv 和全部 8 组固定 anchors。测试、验证与固定 anchors 都不更新参数或写入回放。训练回放和 benchmark 中的 anchors 分开管理。默认流程不训练对照组，不计算额外的 K-shot 曲线。
+
+### Task 01–09 的批量 Wake
+
+默认 `--batch-size 16`。例如在项目根目录执行 `bash run.sh --cl --rank 8 --batch-size 32`，每批最多并行处理 32 条序列。传入 `--batch-size 1` 可用原来的单流 KV Cache 路径做对照。续训时默认沿用检查点的批大小，显式传参可以覆盖它。
+
+- 按任务缓存冻结主干的完整因果前缀、FFN 特征和软路由，供多轮训练和 Deep Sleep 回放复用。缓存只覆盖当前任务的训练集，显存占用随该任务的总填充长度增加。S、E 和临时 P 始终读取当前值。
+- 同一序列按事件顺序更新。每个时间步对有效行的损失求和，一次求导得到每行激活槽的梯度。所有槽都参与软检索。每行有独立的 P、均值、方差、门控和梯度裁剪。最后一个事件没有预测目标，结束的行不再更新或计数。
+- 切槽、周期到达或序列结束时触发 Light Sleep。同一步先完成全部有效行的预测和更新，再按行序验证并写入共享 E。成功写入只扣减提交行的 P，下一步所有行都能读到新的 E。每批结束执行一次 Deep Sleep。批大小会改变共享记忆的写入时机，比较实验时请保持一致。
 
 ### 检查点与恢复
 
@@ -204,7 +212,7 @@ utility      = local_gain - lambda_interf * interference - lambda_write * write_
 
 ### Deep Sleep
 
-默认在每条有效流最后一次 Light 结束后执行一次。使用离线槽计数与已完成在线预测的槽计数之和，计算 `p_m = n_m / sum(n)`、`C = sum_m p_m E_m`，执行 `S += rate C`、`E_m -= rate C`。默认 rate 为 0.5，所有槽都执行平移，包括零频槽和 fallback。总计数为零时跳过。
+单流模式在每条有效流最后一次 Light 结束后执行一次，批量 CL 在每批结束后执行一次。使用离线槽计数与已完成在线预测的槽计数之和，计算 `p_m = n_m / sum(n)`、`C = sum_m p_m E_m`，执行 `S += rate C`、`E_m -= rate C`。默认 rate 为 0.5，所有槽都执行平移，包括零频槽和 fallback。总计数为零时跳过。
 
 完整模型在相同 P 快照下做写回前后回放，并检查每个 S+E_m 和所有有效位置的强度头 logits。另开 `semantic_only=True`，关闭 E 和 P 并重建 LSTM 历史，独立报告语义分支的 NLL。正的 `semantic_gain` 表示回放 NLL 下降。完整模型保持等价并不保证语义分支提高。
 

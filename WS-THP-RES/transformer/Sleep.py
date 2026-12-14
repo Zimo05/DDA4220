@@ -34,16 +34,17 @@ class LightSleep:
         return None
 
     @torch.no_grad()
-    def __call__(self, wake, slot, reason='manual'):
+    def __call__(self, wake, slot, reason='manual', *, row=0, records=None):
         if wake.pending is not None:
             raise RuntimeError("Cannot consolidate an open interval")
         if not 0 <= slot < len(wake.usage):
             raise ValueError("Invalid slot")
-        records = wake.replay[slot]
+        if records is None:
+            records = wake.replay[slot]
         if not records:
             return dict(status='empty', slot=slot, reason=reason)
         e = wake.block.E[slot]
-        p = wake.working.adapters[0, slot]
+        p = wake.working.adapters[row, slot]
         old_e, old_p = e.clone(), p.clone()
         # A short visit can validate a residual from a previous visit. On the
         # first transition of a fresh slot the snapshot is zero, so no write.
@@ -57,13 +58,14 @@ class LightSleep:
         cost = delta.double().square().sum()
         groups = [(i, group) for i, group in enumerate(wake.anchors) if group]
         samples = list(records) + [obs for _, group in groups for obs in group]
-        h, logits, baseline_loss = wake.replay_scores(samples)
+        score = wake.prepare_replay(samples, row=row)
+        h, logits, baseline_loss = score()
         accepted = False
         try:
             e.add_(delta)
             # Retain all Wake updates made during validation in working memory.
             p.sub_(delta)
-            new_h, new_logits, candidate_loss = wake.replay_scores(samples)
+            new_h, new_logits, candidate_loss = score()
             # All other E_m + P_m are untouched. Equality here preserves the
             # effective matrix for ANY soft mixture, even when this slot loses.
             # Reduce diagnostics on-device and synchronize once for the decision.
@@ -129,7 +131,7 @@ class DeepSleep:
 
     @staticmethod
     @torch.no_grad()
-    def evaluate(wake, times, marks):
+    def evaluate(wake, times, marks, batch=None):
         """Replay complete observed streams, rebuilding LSTM state for each mode."""
         model = wake.model
         times = torch.as_tensor(times, device=wake.block.S.device, dtype=wake.block.S.dtype)
@@ -140,12 +142,16 @@ class DeepSleep:
             raise ValueError("Replay needs matching sequences with a valid transition")
         valid = marks[:, 1:].ne(0)
         # Replay the same fixed P snapshot on each side. Never score this as online NLL.
-        snapshot = WorkingMemory(wake.block, len(marks))
-        snapshot.adapters.copy_(wake.working.adapters)
+        if batch is None:
+            snapshot = WorkingMemory(wake.block, len(marks))
+            snapshot.adapters.copy_(wake.working.adapters)
 
         def run(semantic):
-            hidden, _ = model(marks, times, semantic_only=semantic,
-                              working=None if semantic else snapshot)
+            if batch is None:
+                hidden, _ = model(marks, times, semantic_only=semantic,
+                                  working=None if semantic else snapshot)
+            else:
+                hidden = batch.replay_hidden(wake, semantic)
             losses = Utils.causal_nll(model, hidden[:, :-1], times, marks, wake.samples)
             return model.linear(hidden[:, :-1])[valid], losses[valid].mean().item()
         logits, full = run(False)

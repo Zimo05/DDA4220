@@ -12,6 +12,7 @@ import Utils
 from Main import train_epoch
 from Online import run_stream
 from preprocess.Dataset import get_dataloader, read_sequences
+from transformer.Batch import prepare_batch, run_batch
 from transformer.Models import Transformer
 from transformer.Sleep import DeepSleep, LightSleep
 from transformer.Wake import Context, Observation, WakeController
@@ -94,8 +95,10 @@ def make_wake(model, cfg):
 
 def pack_history(wake):
     """Only tensors and primitive values for weights_only loading. No transient P or KV."""
-    return [[dict(start=o.context.start, x=o.context.x, base=o.context.base, v=o.context.v,
-                  weights=o.context.weights, recurrent=o.context.recurrent, end=o.end, mark=o.mark)
+    # Clone slices so torch.save never serializes the entire cached training batch.
+    return [[dict(start=o.context.start.clone(), x=o.context.x.clone(), base=o.context.base.clone(),
+                  v=o.context.v.clone(), weights=o.context.weights.clone(), recurrent=o.context.recurrent,
+                  end=o.end.clone(), mark=o.mark.clone())
              for o in group] for group in wake.anchors]
 
 
@@ -178,13 +181,22 @@ def bootstrap(data, cfg, device, checkpoint):
 
 def train_task(wake, data, task, cfg, checkpoint, history):
     deep = DeepSleep(rate=cfg['rate'])
+    streams = data.split(task, 'train')
+    size = cfg['batch_size']
+    if size > 1:
+        # Only attention, the frozen FFN projections and routing survive a pass.
+        batches = [prepare_batch(wake, times, marks)
+                   for times, _, marks in get_dataloader(streams, size, shuffle=False)]
     best = math.inf
     for epoch in range(1, cfg['passes']+1):
         totals = dict(nll_sum=0., transitions=0, light_writes=0, light_rejections=0)
-        for sequence in data.split(task, 'train'):
-            # Preserve file order and independent stream boundaries.
-            result = run_stream(wake, [e['time_since_start'] for e in sequence],
-                                [e['type_event']+1 for e in sequence], deep)
+        if size == 1:
+            results = (run_stream(wake, [e['time_since_start'] for e in sequence],
+                                  [e['type_event']+1 for e in sequence], deep)
+                       for sequence in streams)
+        else:
+            results = (run_batch(wake, batch, deep) for batch in batches)
+        for result in results:
             for key in totals:
                 totals[key] += result[key]
         totals['online_nll'] = totals.pop('nll_sum')/totals['transitions']
@@ -206,11 +218,15 @@ def run(args):
     cfg = {k:v for k,v in vars(args).items()
            if k not in ('data', 'out', 'resume', 'eval_only', 'until', 'device')}
     history, start = [], 0
+    if args.batch_size is not None and args.batch_size < 1:
+        raise ValueError('--batch-size must be positive')
     if args.resume:
         state = torch.load(args.resume, map_location=device, weights_only=True)
         if state.get('format') != 'ws-cl-v1' or state['manifest_sha256'] != data.digest:
             raise ValueError('Incompatible checkpoint or benchmark manifest')
         cfg = state['config']
+        if args.batch_size is not None:
+            cfg['batch_size'] = args.batch_size
         if args.rank is not None and args.rank != cfg['rank']:
             raise ValueError(f"Checkpoint projector rank is {cfg['rank']}, requested {args.rank}. "
                              "Use a new run to change the projector rank.")
@@ -234,6 +250,8 @@ def run(args):
     elif args.eval_only:
         raise ValueError('--eval-only requires --resume CHECKPOINT')
     else:
+        if cfg['batch_size'] is None:
+            cfg['batch_size'] = 16
         if cfg['rank'] is None:
             cfg['rank'] = 16
         if min(cfg[k] for k in ['epochs','passes','batch_size','width','heads','layers','rank','slots']) < 1:
@@ -288,7 +306,8 @@ def parser():
     p.add_argument('--until', type=int, help='Last task ID, inclusive')
     p.add_argument('--epochs', type=int, default=30, help='Epochs per task-00 offline stage')
     p.add_argument('--passes', type=int, default=50, help='Epochs per task after task 00 (default: %(default)s)')
-    p.add_argument('--batch-size', type=int, default=16)
+    p.add_argument('--batch-size', type=int,
+                   help='Training and scoring streams per batch (default 16). Use 1 for serial Wake.')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--width', type=int, default=256)
     p.add_argument('--heads', type=int, default=4)
